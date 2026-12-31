@@ -93,18 +93,13 @@ it("changes project from the breadcrumb, for a draft and from a started thread",
   using _environment = installFakeEnvironment([thread], {
     extraProjects: [{ id: otherProjectId, title: "other" }],
   });
-  __setClientSettingsForTests({
-    ...DEFAULT_CLIENT_SETTINGS,
-    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
-  });
   const draftId = DraftId.make("draft-breadcrumb-project");
   const drafts = useComposerDraftStore.getState();
   drafts.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId);
   drafts.setPrompt(draftId, "Keep this text");
 
-  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
-  await router.load();
-  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await using app = await openApp(`/draft/${draftId}`);
+  const { router } = app;
   const picker = () =>
     page.getByRole("navigation", { name: "Thread breadcrumb" }).getByRole("combobox");
 

@@ -1,4 +1,21 @@
+import { createStore, useStore } from "zustand";
 import { ID_RETOUR } from "../j3/menuSlash.logic";
+
+const NO_HIGHLIGHT = {
+  highlightedItemId: null as string | null,
+  highlightedSearchKey: null as string | null,
+};
+
+/**
+ * The suggestion the user moved to and the search it belongs to. Kept outside React state so
+ * moving it renders two rows, not the composer.
+ */
+export function createComposerMenuHighlight() {
+  const store = createStore(() => NO_HIGHLIGHT);
+  return { ...store, clear: () => store.setState(NO_HIGHLIGHT) };
+}
+
+export type ComposerMenuHighlight = ReturnType<typeof createComposerMenuHighlight>;
 
 export function resolveComposerMenuActiveItemId(input: {
   items: ReadonlyArray<{ id: string }>;
@@ -31,4 +48,15 @@ export function nextComposerMenuIndex(
     return items[0]?.id === ID_RETOUR && items.length > 1 ? 1 : 0;
   }
   return (current + (key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+}
+
+export function useComposerMenuActiveItemId(
+  highlight: ComposerMenuHighlight,
+  items: ReadonlyArray<{ id: string }>,
+  currentSearchKey: string | null,
+  selectsFirst: boolean,
+) {
+  return useStore(highlight, (state) =>
+    resolveComposerMenuActiveItemId({ items, currentSearchKey, selectsFirst, ...state }),
+  );
 }

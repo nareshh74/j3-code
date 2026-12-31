@@ -11,7 +11,7 @@ function Sonde({ speech }: { speech: Speech }) {
     speech,
     disabled: false,
     terminalOpen: false,
-    modelPickerOpen: false,
+    isModelPickerOpen: () => false,
   });
   return null;
 }
