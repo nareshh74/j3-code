@@ -9,6 +9,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import { ComposerCommandMenu, type ComposerCommandItem } from "../chat/ComposerCommandMenu";
 import { ComposerCommandMenuLayer } from "../chat/ComposerCommandMenuLayer";
+import { createComposerMenuHighlight } from "../chat/composerMenuHighlight";
 import { ScrollToEndButton } from "../chat/TimelineOverlays";
 import { rangerMenuSlash, USAGE_DE_DEPART } from "./menuSlash.logic";
 
@@ -36,7 +37,7 @@ const ITEMS: ComposerCommandItem[] = [
 
 function Menu({ query, onSelect }: { query: string; onSelect: () => void }) {
   const [ancre, setAncre] = useState<HTMLElement | null>(null);
-  const [actif, setActif] = useState<string | null>(null);
+  const [highlight] = useState(createComposerMenuHighlight);
   const formulaire = useRef<HTMLFormElement>(null);
   const trouves = ITEMS.filter((item) => item.label.includes(query));
   const groupes = rangerMenuSlash(
@@ -63,8 +64,8 @@ function Menu({ query, onSelect }: { query: string; onSelect: () => void }) {
           resolvedTheme="dark"
           isLoading={false}
           triggerKind="slash-command"
-          activeItemId={actif}
-          onHighlightedItemChange={setActif}
+          highlight={highlight}
+          searchKey={query}
           onSelect={onSelect}
           onDismiss={() => {}}
         />

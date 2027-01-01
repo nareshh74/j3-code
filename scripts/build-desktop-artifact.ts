@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // oxlint-disable effecttsgo/node-builtin-import -- Node's typed junction API avoids Windows symlink privileges while keeping the probe isolated.
 
+import type { Rolldown } from "vite-plus/pack";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeCrypto from "node:crypto";
 import * as NodeModule from "node:module";
@@ -34,6 +35,7 @@ import { applyWebBrandAssets } from "./apply-web-brand-assets.ts";
 import {
   BRAND_ASSET_PATHS,
   resolveWebAssetBrandForChannel,
+  resolveWebIconOverrides,
   type WebAssetBrand,
 } from "./lib/brand-assets.ts";
 import { getDefaultBuildArch } from "./lib/build-target-arch.ts";
@@ -784,6 +786,7 @@ const WindowsPackagedPayloadValidationReason = Schema.Literals([
   "wsl-runtime-missing",
   "wsl-runtime-invalid",
   "file-limit-exceeded",
+  "official-update-feed-forbidden",
 ]);
 
 export class WindowsPackagedPayloadValidationError extends Schema.TaggedError<WindowsPackagedPayloadValidationError>()(
@@ -818,6 +821,11 @@ export class WindowsPackagedPayloadValidationError extends Schema.TaggedError<Wi
     }
     if (this.reason === "sidecar-missing") {
       return "Windows packaged payload is missing resources/server.asar.";
+    }
+    if (this.reason === "official-update-feed-forbidden") {
+      return this.cause instanceof Error
+        ? this.cause.message
+        : "J3 Windows build must not ship the official pingdotgg/t3code update feed.";
     }
     return `Windows packaged application directory was not found at ${this.packagedAppDir}.`;
   }
@@ -1030,6 +1038,8 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   "!apps/desktop/prod-resources/browser-secret/**/*",
   "!apps/desktop/prod-resources/apple-speech",
   "!apps/desktop/prod-resources/apple-speech/**/*",
+  "!apps/desktop/prod-resources/mac-modifier-pair",
+  "!apps/desktop/prod-resources/mac-modifier-pair/**/*",
   "!apps/desktop/prod-resources/windows-server",
   "!apps/desktop/prod-resources/windows-server/**/*",
   "!apps/desktop/prod-resources/wsl-runtime.tar.gz",
@@ -1166,6 +1176,9 @@ export const LINUX_REQUIRED_RESOURCE_EXECUTABLES = [
 ] as const;
 export const MAC_APPLE_SPEECH_EXTRA_RESOURCES = [
   { from: "apps/desktop/prod-resources/apple-speech", to: "apple-speech" },
+] as const;
+const MAC_MODIFIER_PAIR_EXTRA_RESOURCES = [
+  { from: "apps/desktop/prod-resources/mac-modifier-pair", to: "mac-modifier-pair" },
 ] as const;
 
 export interface MacPasskeySigningConfiguration {
@@ -1718,6 +1731,47 @@ export const pruneCursorSdkBuilds = Effect.fn("pruneCursorSdkBuilds")(function* 
   for (const build of ["esm", "bundled"]) {
     yield* fs.remove(path.join(dist, build), { recursive: true, force: true });
   }
+});
+
+const untrustedDesktopBundle = Config.Boolean("T3CODE_DESKTOP_UNTRUSTED_BUNDLE").pipe(
+  Config.withDefault(false),
+);
+
+// Keep undici external for the CLI and Cursor, but avoid loading its entire CommonJS tree
+// one module at a time from the Windows server archive.
+export const bundleWindowsUndici = Effect.fn("bundleWindowsUndici")(function* (
+  stageDir: string,
+  asarPath: string,
+) {
+  if (yield* untrustedDesktopBundle) return;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const entry = yield* assertStagedPathWithinStageDir(
+    stageDir,
+    path.join(stageDir, "node_modules/undici/index.js"),
+    "bundle Windows undici",
+  );
+  const bundled = yield* Effect.tryPromise({
+    try: async () => {
+      const { build } = await import("esbuild");
+      const result = await build({
+        entryPoints: [entry],
+        bundle: true,
+        platform: "node",
+        format: "cjs",
+        target: "node24",
+        minify: true,
+        // Proxy detection uses the dispatcher's constructor name.
+        keepNames: true,
+        write: false,
+      });
+      return result.outputFiles[0]!.contents;
+    },
+    catch: (cause) => new WindowsServerSidecarPackError({ asarPath, cause }),
+  });
+  // pnpm can hard-link the original entry to its store.
+  yield* fs.writeFile(`${entry}.bundle`, bundled, { flag: "wx" });
+  yield* fs.rename(`${entry}.bundle`, entry);
 });
 
 export function createStageWorkspaceConfig(input: {
@@ -2360,7 +2414,7 @@ export const copyDirectoryPreservingSymlinks = Effect.fn("copyDirectoryPreservin
 export const verifyPackagedBundleIsSelfContained = Effect.fn("verifyPackagedBundleIsSelfContained")(
   function* (input: { readonly asarPath: string; readonly verbose: boolean }) {
     // A PR preview's bundle is untrusted and this job may hold signing secrets, so never run it.
-    if (yield* Config.Boolean("T3CODE_DESKTOP_UNTRUSTED_BUNDLE").pipe(Config.withDefault(false))) {
+    if (yield* untrustedDesktopBundle) {
       yield* Effect.log(
         "[desktop-artifact] Skipped the bundle self-check for an untrusted bundle.",
       );
@@ -2640,6 +2694,31 @@ export const stageAppleSpeech = Effect.fn("stageAppleSpeech")(function* (input: 
   );
 });
 
+const stageMacModifierPair = Effect.fn("stageMacModifierPair")(function* (input: {
+  readonly repoRoot: string;
+  readonly stageResourcesDir: string;
+  readonly platform: typeof BuildPlatform.Type;
+  readonly arch: typeof BuildArch.Type;
+  readonly verbose: boolean;
+}) {
+  if (input.platform !== "mac") return;
+  const path = yield* Path.Path;
+  yield* runCommand(
+    ChildProcess.make(
+      "node",
+      [
+        path.join(input.repoRoot, "apps/desktop/scripts/build-mac-modifier-pair.ts"),
+        "--arch",
+        input.arch,
+        "--output",
+        path.join(input.stageResourcesDir, "mac-modifier-pair", "t3-mac-modifier-pair"),
+      ],
+      { cwd: input.repoRoot },
+    ),
+    { label: "build macOS modifier-pair helper", verbose: input.verbose },
+  );
+});
+
 const generateMacIconSet = Effect.fn("build-desktop-artifact.generateMacIconSet")(function* (
   sourcePng: string,
   targetIcns: string,
@@ -2894,6 +2973,37 @@ export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig"
   };
 });
 
+// J3 prerelease builds track a newer upstream migration head while sharing the official AppId and
+// install slot. A prerelease like 0.1.18-j3.1 sorts BELOW the official 0.1.18 release, so the
+// official update feed would "update" J3 back to an older-migration build and brick the database.
+export const J3_VERSION_PATTERN = /-j3(?:[.-]|$)/i;
+export const isJ3Version = (version: string): boolean => J3_VERSION_PATTERN.test(version);
+
+const isOfficialGitHubFeedYml = (contents: string): boolean =>
+  (/^\s*owner:\s*["']?pingdotgg["']?\s*$/m.test(contents) &&
+    /^\s*repo:\s*["']?t3code["']?\s*$/m.test(contents)) ||
+  /github\.com\/pingdotgg\/t3code/i.test(contents);
+
+/**
+ * Pure check for a packaged Windows `resources/app-update.yml`. Returns an actionable error
+ * message when a J3 build's baked update feed points at the official T3 release feed; returns
+ * undefined when the feed file is absent (the expected J3 case) or points somewhere else.
+ */
+export function inspectJ3WindowsUpdateFeed(
+  version: string,
+  appUpdateYmlContents: string | undefined,
+): string | undefined {
+  if (!isJ3Version(version) || appUpdateYmlContents === undefined) return undefined;
+  if (!isOfficialGitHubFeedYml(appUpdateYmlContents)) return undefined;
+  return [
+    `J3 build ${version} must not bake the official pingdotgg/t3code update feed into`,
+    "resources/app-update.yml. The J3 prerelease sorts below the matching official release, so",
+    "electron-updater or winget would replace it with an older-migration build.",
+    "Keep publish disabled (buildConfig.publish = null) or set T3CODE_DESKTOP_UPDATE_REPOSITORY",
+    "to the J3 fork.",
+  ].join(" ");
+}
+
 export function resolveDesktopUpdateChannel(version: string): "latest" | "nightly" {
   return /-nightly\.\d{8}\.\d+$/.test(version) ? "nightly" : "latest";
 }
@@ -3001,6 +3111,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
       ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
       ...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
+      ...(platform === "mac" ? MAC_MODIFIER_PAIR_EXTRA_RESOURCES : []),
       ...(platform === "win" ? WINDOWS_SERVER_EXTRA_RESOURCES : []),
       ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
     ],
@@ -3009,7 +3120,18 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
   buildConfig.publish = null;
   if (!isDesktopPreviewVersion(version)) {
-    const publishConfig = yield* resolveGitHubPublishConfig(updateChannel);
+    let publishConfig = yield* resolveGitHubPublishConfig(updateChannel);
+    if (
+      publishConfig &&
+      isJ3Version(version) &&
+      publishConfig.owner === "pingdotgg" &&
+      publishConfig.repo === "t3code"
+    ) {
+      yield* Effect.log(
+        `[desktop-artifact] J3 version ${version}: refusing to bake official pingdotgg/t3code update feed; publish stays disabled.`,
+      );
+      publishConfig = undefined;
+    }
     if (publishConfig) {
       buildConfig.publish = [publishConfig];
     } else if (mockUpdates) {
@@ -3029,8 +3151,21 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     buildConfig.mac = {
       target: target === "dmg" ? [target, "zip"] : [target],
       icon: "icon.icns",
+      // Without an asset catalog, macOS 26 and newer draw some sizes of our .icns on a grey tile.
+      extraResources: [
+        {
+          from: path.join(
+            repoRoot,
+            "assets",
+            updateChannel === "nightly" ? "nightly" : "prod",
+            "Assets.car",
+          ),
+          to: "Assets.car",
+        },
+      ],
       category: "public.app-category.developer-tools",
       extendInfo: {
+        CFBundleIconName: "app-icon",
         // macOS 26 offers Messages/Mail codes in every text field unless opted out.
         NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac: true,
         NSLocalNetworkUsageDescription:
@@ -3306,6 +3441,128 @@ export const packWindowsServerAsar = Effect.fn("packWindowsServerAsar")(function
   }
 });
 
+function windowsServerStartupGroups(context: Rolldown.PluginContext, path: Path.Path) {
+  const entries = [...context.getModuleIds()]
+    .filter((id) => context.getModuleInfo(id)?.isEntry)
+    .sort();
+  const server = entries.find((id) => path.basename(id) === "server.mjs");
+  if (!server) throw new Error("Missing Windows server entry");
+
+  // Two modules can share a file only if they run back-to-back in every entry that
+  // reaches either one. Otherwise bundling can move code ahead of a shared side effect.
+  const roots = new Set(entries);
+  const orders = new Map<string, Map<string, number>>();
+  for (const root of roots) {
+    const seen = new Set<string>();
+    const positions = new Map<string, number>();
+    function visit(id: string) {
+      if (seen.has(id)) return;
+      seen.add(id);
+      const info = context.getModuleInfo(id);
+      if (!info) return;
+      for (const child of info.importedIds) visit(child);
+      if (root !== server) {
+        for (const child of info.dynamicallyImportedIds) roots.add(child);
+      }
+      positions.set(id, positions.size);
+    }
+    visit(root);
+    orders.set(root, positions);
+  }
+
+  const groups = new Map<string, string>();
+  const ordersByRoot = [...orders.values()];
+  let previous: string | undefined;
+  let group = 0;
+  for (const id of orders.get(server)!.keys()) {
+    if (!path.isAbsolute(id)) continue;
+    const prior = previous;
+    if (
+      prior &&
+      ordersByRoot.some((order) => {
+        const a = order.get(prior);
+        const b = order.get(id);
+        return a === undefined ? b !== undefined : b !== a + 1;
+      })
+    ) {
+      group++;
+    }
+    groups.set(id, "startup" + group);
+    previous = id;
+  }
+  return groups;
+}
+
+export const stageWindowsServerDist = Effect.fn("stageWindowsServerDist")(function* (
+  source: string,
+  destination: string,
+  asarPath: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  yield* fs.makeDirectory(destination, { recursive: true });
+  // A preview's imports must not make the bundler read files from the signing host.
+  if (yield* untrustedDesktopBundle) return yield* fs.copy(source, destination);
+  const names = yield* fs.readDirectory(source);
+  for (const name of names) {
+    if (!name.endsWith(".mjs") && !name.endsWith(".mjs.map")) {
+      yield* fs.copy(path.join(source, name), path.join(destination, name));
+    }
+  }
+  yield* Effect.tryPromise({
+    try: async () => {
+      // The standalone artifact verifier imports this script but never runs the bundler.
+      const { Rolldown }: typeof import("vite-plus/pack") = await import(
+        import.meta.resolve("vite-plus/pack")
+      );
+      let groups: ReadonlyMap<string, string>;
+      await Rolldown.build({
+        cwd: source,
+        tsconfig: false,
+        platform: "node",
+        input: ["./bin.mjs", "./server.mjs", "./claude-history-worker.mjs"],
+        external: (id) => !id.startsWith(".") && !path.isAbsolute(id),
+        preserveEntrySignatures: "allow-extension",
+        treeshake: false,
+        plugins: [
+          {
+            name: "windows-server-startup",
+            buildEnd(error) {
+              if (error) return;
+              // A server entry missing from `input` would otherwise be absent only on Windows.
+              const bundled = new Set([...this.getModuleIds()].map((id) => path.basename(id)));
+              const dropped = names.filter((name) => name.endsWith(".mjs") && !bundled.has(name));
+              if (dropped.length > 0) {
+                this.error(`Windows server entries do not reach ${dropped.join(", ")}`);
+              }
+              groups = windowsServerStartupGroups(this, path);
+            },
+          },
+        ],
+        output: {
+          dir: destination,
+          format: "esm",
+          minify: true,
+          keepNames: true,
+          charset: "ascii",
+          entryFileNames: "[name].mjs",
+          chunkFileNames: "[name]-[hash].mjs",
+          codeSplitting: {
+            groups: [
+              {
+                debugName: "windows-startup",
+                name: (id) => groups.get(id) ?? null,
+                includeDependenciesRecursively: false,
+              },
+            ],
+          },
+        },
+      });
+    },
+    catch: (cause) => new WindowsServerSidecarPackError({ asarPath, cause }),
+  });
+});
+
 export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(function* (input: {
   readonly stageRoot: string;
   readonly repoRoot: string;
@@ -3324,8 +3581,11 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
   const path = yield* Path.Path;
 
   const serverStageDir = path.join(input.stageRoot, "server");
-  yield* fs.makeDirectory(path.join(serverStageDir, "apps/server"), { recursive: true });
-  yield* fs.copy(input.serverDistDir, path.join(serverStageDir, "apps/server/dist"));
+  yield* stageWindowsServerDist(
+    input.serverDistDir,
+    path.join(serverStageDir, "apps/server/dist"),
+    input.asarPath,
+  );
 
   const sidecarDependencies = {
     ...input.runtimeExternalDependencies,
@@ -3353,7 +3613,8 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
       arch: input.arch,
       allowBuilds: input.allowBuilds,
       patchedDependencies: sidecarPatchedDependencies,
-      overrides: input.overrides,
+      // Staging resolves outside the workspace lock; keep ONNX's locked ZIP dependency.
+      overrides: { ...input.overrides, "onnxruntime-node>adm-zip": "0.6.1" },
     }),
     // server.asar cannot carry pnpm symlinks or junctions; install physical hoisted dependencies.
     nodeLinker: "hoisted" as const,
@@ -3379,6 +3640,7 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
 
   yield* pruneOnnxBindings(serverStageDir, "win", input.arch);
   yield* pruneCursorSdkBuilds(serverStageDir);
+  yield* bundleWindowsUndici(serverStageDir, input.asarPath);
   yield* Effect.log("[desktop-artifact] Packing server.asar...");
   yield* fs.makeDirectory(path.dirname(input.asarPath), { recursive: true });
   yield* packWindowsServerAsar({
@@ -3543,6 +3805,7 @@ export const validateWindowsPackagedPayload = Effect.fn(
   "desktopArtifact.validateWindowsPackagedPayload",
 )(function* (input: {
   readonly stageDistDir: string;
+  readonly version: string;
   readonly appExecutableName: string;
   readonly targetArch: typeof BuildArch.Type;
   readonly expectWslRuntime?: boolean;
@@ -3581,6 +3844,20 @@ export const validateWindowsPackagedPayload = Effect.fn(
 
   const resourcesDir = path.join(packagedAppDir, "resources");
   const asarPath = path.join(resourcesDir, WINDOWS_SERVER_ASAR_RESOURCE);
+  const appUpdateYml = yield* fs
+    .readFileString(path.join(resourcesDir, "app-update.yml"))
+    .pipe(Effect.option);
+  const j3FeedViolation = inspectJ3WindowsUpdateFeed(
+    input.version,
+    Option.getOrUndefined(appUpdateYml),
+  );
+  if (j3FeedViolation !== undefined) {
+    return yield* new WindowsPackagedPayloadValidationError({
+      reason: "official-update-feed-forbidden",
+      packagedAppDir,
+      cause: new Error(j3FeedViolation),
+    });
+  }
   if (!(yield* fs.exists(asarPath).pipe(Effect.orElseSucceed(() => false)))) {
     return yield* new WindowsPackagedPayloadValidationError({
       reason: "sidecar-missing",
@@ -4106,8 +4383,21 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   }
 
   const webAssetBrand = resolveDesktopWebAssetBrand(appVersion);
-  yield* applyWebBrandAssets(webAssetBrand, "apps/server/dist/client");
-  yield* Effect.log(`[desktop-artifact] Applied ${webAssetBrand} web client branding.`);
+  if (options.platform === "win") {
+    for (const { targetRelativePath } of resolveWebIconOverrides(
+      webAssetBrand,
+      path.dirname(bundledClientEntry),
+    )) {
+      yield* fs.copyFile(
+        path.join(repoRoot, "apps/web/public", path.basename(targetRelativePath)),
+        targetRelativePath,
+      );
+    }
+    yield* Effect.log("[desktop-artifact] Restored J3 web client icons.");
+  } else {
+    yield* applyWebBrandAssets(webAssetBrand, "apps/server/dist/client");
+    yield* Effect.log(`[desktop-artifact] Applied ${webAssetBrand} web client branding.`);
+  }
   yield* validateBundledClientAssets(path.dirname(bundledClientEntry));
 
   yield* fs.makeDirectory(path.join(stageAppDir, "apps/desktop"), { recursive: true });
@@ -4163,6 +4453,13 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     verbose: options.verbose,
   });
   yield* stageAppleSpeech({
+    repoRoot,
+    stageResourcesDir,
+    platform: options.platform,
+    arch: options.arch,
+    verbose: options.verbose,
+  });
+  yield* stageMacModifierPair({
     repoRoot,
     stageResourcesDir,
     platform: options.platform,
@@ -4448,6 +4745,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   if (options.platform === "win") {
     yield* validateWindowsPackagedPayload({
       stageDistDir,
+      version: appVersion,
       appExecutableName: `${resolveDesktopProductName(appVersion)}.exe`,
       targetArch: options.arch,
       expectWslRuntime: bundlesWslRuntime({
