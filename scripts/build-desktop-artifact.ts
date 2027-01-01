@@ -786,6 +786,7 @@ const WindowsPackagedPayloadValidationReason = Schema.Literals([
   "wsl-runtime-missing",
   "wsl-runtime-invalid",
   "file-limit-exceeded",
+  "official-update-feed-forbidden",
 ]);
 
 export class WindowsPackagedPayloadValidationError extends Schema.TaggedError<WindowsPackagedPayloadValidationError>()(
@@ -820,6 +821,11 @@ export class WindowsPackagedPayloadValidationError extends Schema.TaggedError<Wi
     }
     if (this.reason === "sidecar-missing") {
       return "Windows packaged payload is missing resources/server.asar.";
+    }
+    if (this.reason === "official-update-feed-forbidden") {
+      return this.cause instanceof Error
+        ? this.cause.message
+        : "J3 Windows build must not ship the official pingdotgg/t3code update feed.";
     }
     return `Windows packaged application directory was not found at ${this.packagedAppDir}.`;
   }
@@ -2967,6 +2973,37 @@ export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig"
   };
 });
 
+// J3 prerelease builds track a newer upstream migration head while sharing the official AppId and
+// install slot. A prerelease like 0.1.18-j3.1 sorts BELOW the official 0.1.18 release, so the
+// official update feed would "update" J3 back to an older-migration build and brick the database.
+export const J3_VERSION_PATTERN = /-j3(?:[.-]|$)/i;
+export const isJ3Version = (version: string): boolean => J3_VERSION_PATTERN.test(version);
+
+const isOfficialGitHubFeedYml = (contents: string): boolean =>
+  (/^\s*owner:\s*["']?pingdotgg["']?\s*$/m.test(contents) &&
+    /^\s*repo:\s*["']?t3code["']?\s*$/m.test(contents)) ||
+  /github\.com\/pingdotgg\/t3code/i.test(contents);
+
+/**
+ * Pure check for a packaged Windows `resources/app-update.yml`. Returns an actionable error
+ * message when a J3 build's baked update feed points at the official T3 release feed; returns
+ * undefined when the feed file is absent (the expected J3 case) or points somewhere else.
+ */
+export function inspectJ3WindowsUpdateFeed(
+  version: string,
+  appUpdateYmlContents: string | undefined,
+): string | undefined {
+  if (!isJ3Version(version) || appUpdateYmlContents === undefined) return undefined;
+  if (!isOfficialGitHubFeedYml(appUpdateYmlContents)) return undefined;
+  return [
+    `J3 build ${version} must not bake the official pingdotgg/t3code update feed into`,
+    "resources/app-update.yml. The J3 prerelease sorts below the matching official release, so",
+    "electron-updater or winget would replace it with an older-migration build.",
+    "Keep publish disabled (buildConfig.publish = null) or set T3CODE_DESKTOP_UPDATE_REPOSITORY",
+    "to the J3 fork.",
+  ].join(" ");
+}
+
 export function resolveDesktopUpdateChannel(version: string): "latest" | "nightly" {
   return /-nightly\.\d{8}\.\d+$/.test(version) ? "nightly" : "latest";
 }
@@ -3083,7 +3120,18 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
   buildConfig.publish = null;
   if (!isDesktopPreviewVersion(version)) {
-    const publishConfig = yield* resolveGitHubPublishConfig(updateChannel);
+    let publishConfig = yield* resolveGitHubPublishConfig(updateChannel);
+    if (
+      publishConfig &&
+      isJ3Version(version) &&
+      publishConfig.owner === "pingdotgg" &&
+      publishConfig.repo === "t3code"
+    ) {
+      yield* Effect.log(
+        `[desktop-artifact] J3 version ${version}: refusing to bake official pingdotgg/t3code update feed; publish stays disabled.`,
+      );
+      publishConfig = undefined;
+    }
     if (publishConfig) {
       buildConfig.publish = [publishConfig];
     } else if (mockUpdates) {
@@ -3757,6 +3805,7 @@ export const validateWindowsPackagedPayload = Effect.fn(
   "desktopArtifact.validateWindowsPackagedPayload",
 )(function* (input: {
   readonly stageDistDir: string;
+  readonly version: string;
   readonly appExecutableName: string;
   readonly targetArch: typeof BuildArch.Type;
   readonly expectWslRuntime?: boolean;
@@ -3795,6 +3844,20 @@ export const validateWindowsPackagedPayload = Effect.fn(
 
   const resourcesDir = path.join(packagedAppDir, "resources");
   const asarPath = path.join(resourcesDir, WINDOWS_SERVER_ASAR_RESOURCE);
+  const appUpdateYml = yield* fs
+    .readFileString(path.join(resourcesDir, "app-update.yml"))
+    .pipe(Effect.option);
+  const j3FeedViolation = inspectJ3WindowsUpdateFeed(
+    input.version,
+    Option.getOrUndefined(appUpdateYml),
+  );
+  if (j3FeedViolation !== undefined) {
+    return yield* new WindowsPackagedPayloadValidationError({
+      reason: "official-update-feed-forbidden",
+      packagedAppDir,
+      cause: new Error(j3FeedViolation),
+    });
+  }
   if (!(yield* fs.exists(asarPath).pipe(Effect.orElseSucceed(() => false)))) {
     return yield* new WindowsPackagedPayloadValidationError({
       reason: "sidecar-missing",
@@ -4682,6 +4745,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   if (options.platform === "win") {
     yield* validateWindowsPackagedPayload({
       stageDistDir,
+      version: appVersion,
       appExecutableName: `${resolveDesktopProductName(appVersion)}.exe`,
       targetArch: options.arch,
       expectWslRuntime: bundlesWslRuntime({

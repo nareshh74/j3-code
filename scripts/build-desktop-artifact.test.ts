@@ -719,6 +719,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         const fixture = yield* makeWindowsPayloadFixture({ copyUnpackedNatives: true });
         const result = yield* validateWindowsPackagedPayload({
           stageDistDir: fixture.stageDistDir,
+          version: "1.2.3",
           appExecutableName: fixture.appExecutableName,
           targetArch: "x64",
         });
@@ -755,6 +756,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           });
           const result = yield* validateWindowsPackagedPayload({
             stageDistDir: fixture.stageDistDir,
+            version: "1.2.3",
             appExecutableName: fixture.appExecutableName,
             targetArch,
             expectWslRuntime: true,
@@ -778,6 +780,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           });
           const error = yield* validateWindowsPackagedPayload({
             stageDistDir: fixture.stageDistDir,
+            version: "1.2.3",
             appExecutableName: fixture.appExecutableName,
             targetArch,
             expectWslRuntime: true,
@@ -795,6 +798,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         const fixture = yield* makeWindowsPayloadFixture({ copyUnpackedNatives: true });
         const error = yield* validateWindowsPackagedPayload({
           stageDistDir: fixture.stageDistDir,
+          version: "1.2.3",
           appExecutableName: fixture.appExecutableName,
           targetArch: "x64",
           expectWslRuntime: true,
@@ -815,6 +819,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         });
         const error = yield* validateWindowsPackagedPayload({
           stageDistDir: fixture.stageDistDir,
+          version: "1.2.3",
           appExecutableName: fixture.appExecutableName,
           targetArch: "x64",
           expectWslRuntime: true,
@@ -836,6 +841,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         const fixture = yield* makeWindowsPayloadFixture({ copyUnpackedNatives: false });
         const error = yield* validateWindowsPackagedPayload({
           stageDistDir: fixture.stageDistDir,
+          version: "1.2.3",
           appExecutableName: fixture.appExecutableName,
           targetArch: "x64",
         }).pipe(Effect.flip);
@@ -855,6 +861,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         const fixture = yield* makeWindowsPayloadFixture({ copyUnpackedNatives: true });
         const error = yield* validateWindowsPackagedPayload({
           stageDistDir: fixture.stageDistDir,
+          version: "1.2.3",
           appExecutableName: fixture.appExecutableName,
           targetArch: "x64",
           fileLimit: 2,
